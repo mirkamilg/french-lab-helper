@@ -25,7 +25,7 @@ import requests
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
 KEY = os.environ.get("CONNECTOR_KEY", "dev")
@@ -1482,6 +1482,66 @@ def reflexes_sync(items: list[dict]) -> dict:
     clean = [{k: i.get(k) for k in keep if i.get(k) not in (None, "", [])} for i in (items or [])[:2000] if i.get("id") and i.get("t")]
     _reflex_store()["snapshot"] = {"at": int(time.time() * 1000), "items": clean}
     return {"stored": len(clean)}
+
+
+# ---------------------------------------------------------------------------
+# Progress: the course notebooks report a small summary here so the French Lab Hub can show it.
+# An artifact page can't read another artifact's data, so this server is the meeting point.
+# ---------------------------------------------------------------------------
+PROGRESS_SOURCES = ("edito", "grammaire")
+PROGRESS_MAX_BYTES = 8000
+
+
+def _small(v, depth: int = 0):
+    """Keep a reported summary to plain JSON of bounded size: short strings, numbers, short lists, shallow dicts."""
+    if isinstance(v, bool) or v is None or isinstance(v, (int, float)):
+        return v
+    if isinstance(v, str):
+        return v[:200]
+    if depth >= 3:
+        return None
+    if isinstance(v, list):
+        return [_small(x, depth + 1) for x in v[:60]]
+    if isinstance(v, dict):
+        return {str(k)[:40]: _small(x, depth + 1) for k, x in list(v.items())[:40]}
+    return str(v)[:200]
+
+
+@mcp.tool(annotations=REFLEX_WRITE, structured_output=False)
+def progress_report(source: str, summary: dict) -> dict:
+    """(For the French Lab notebooks.) Store a notebook's progress summary so the French Lab Hub can show it.
+    source: "edito" (Carnet Édito B2) or "grammaire" (Carnet 法语语法点点通). summary: small JSON, such as
+    {done, total, units: [{n, t, done, total}], mistakes_open}. Each report replaces that notebook's last one."""
+    if source not in PROGRESS_SOURCES:
+        raise ValueError(f"source must be one of {', '.join(PROGRESS_SOURCES)}")
+    clean = _small(summary if isinstance(summary, dict) else {})
+    if len(json.dumps(clean, ensure_ascii=False).encode()) > PROGRESS_MAX_BYTES:
+        raise ValueError("Summary too large.")
+    _reflex_store()[f"progress:{source}"] = {"at": int(time.time() * 1000), "summary": clean}
+    return {"stored": True}
+
+
+def _reflex_stages(items: list[dict]) -> dict:
+    stages: dict = {}
+    for i in items:
+        s = str(i.get("status") or "new").lower()
+        stages[s] = stages.get(s, 0) + 1
+    return stages
+
+
+@mcp.tool(annotations=READ, structured_output=False)
+def progress_get() -> dict:
+    """Everything the French Lab Hub shows: the last summary each course notebook reported (with "at", epoch ms),
+    and Réflexes counts (total, due now, count per learning stage, when the app last synced)."""
+    st = _reflex_store()
+    notebooks = {src: st.get(f"progress:{src}") for src in PROGRESS_SOURCES}
+    snap = st.get("snapshot") or {}
+    items = list(snap.get("items") or [])
+    t = time.time() * 1000
+    return {"notebooks": notebooks,
+            "reflexes": {"updated": snap.get("at"), "total": len(items),
+                         "due": sum(1 for i in items if i.get("due") and i["due"] <= t),
+                         "stages": _reflex_stages(items)}}
 
 
 @mcp.custom_route("/", methods=["GET"])
